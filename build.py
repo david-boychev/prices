@@ -42,6 +42,86 @@ def fetch_rows():
     return rows, stamp
 
 
+PDF_URLS = [
+    "https://pricelist.gsmshop.at/zubehoer01.pdf",
+    "https://pricelist.gsmshop.at/zubehoer_samsung_en.pdf",
+    "https://pricelist.gsmshop.at/zubehoer_apple_en.pdf",
+]
+PDF_PRICE = re.compile(r"^(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}$")
+PDF_INT = re.compile(r"^\d+$")
+PDF_EAN = re.compile(r"^\d{8,14}$")
+
+def parse_pdf_lines(lines):
+    """Rows of the GSMshop accessory PDFs: name [EAN] Art.No Stock In* [EW*] EUR* [note]."""
+    rows, has_ew = [], False
+    for line in lines:
+        if "Art.No" in line:
+            has_ew = "EW*" in line
+            continue
+        toks = line.split()
+        if len(toks) < 5:
+            continue
+        pi = None  # index of the price (a short note like BACK may follow it)
+        for k in range(len(toks) - 1, max(len(toks) - 4, -1), -1):
+            if PDF_PRICE.match(toks[k]):
+                pi = k
+                break
+        if pi is None:
+            continue
+        n_int = 3 if has_ew else 2  # Stock, In*, (EW*)
+        if pi < n_int + 2:
+            continue
+        ints = toks[pi - n_int:pi]
+        if not all(PDF_INT.match(t) for t in ints):
+            continue
+        art = toks[pi - n_int - 1]
+        name_toks = toks[:pi - n_int - 1]
+        if name_toks and PDF_EAN.match(name_toks[-1]):
+            name_toks = name_toks[:-1]
+        name = " ".join(name_toks).strip()
+        if not name:
+            continue
+        cost = float(toks[pi].replace(".", "").replace(",", "."))
+        rows.append({
+            "name": name,
+            "art": art,
+            "stock": int(ints[0]),
+            "incoming": int(ints[1]),
+            "price": round(cost * MARKUP, 2),
+            "tag": "",
+        })
+    return rows
+
+def fetch_pdf_rows(known_arts):
+    """Reads the accessory PDFs. A broken PDF is skipped, it never breaks the build."""
+    out, seen = [], set(known_arts)
+    try:
+        import pdfplumber
+    except ImportError:
+        print("::warning::pdfplumber is not installed - PDF price lists skipped")
+        return out
+    for url in PDF_URLS:
+        try:
+            resp = requests.get(url, timeout=120)
+            resp.raise_for_status()
+            lines = []
+            with pdfplumber.open(io.BytesIO(resp.content)) as pdf:
+                for page in pdf.pages:
+                    lines += (page.extract_text() or "").splitlines()
+            rows = parse_pdf_lines(lines)
+            print(f"{url}: {len(rows)} rows parsed")
+            if len(rows) < 20:
+                print(f"::warning::{url} gave only {len(rows)} rows - skipped (format changed?)")
+                continue
+            for r in rows:
+                if r["art"] in seen or not (r["stock"] > 0 or r["incoming"] > 0):
+                    continue
+                seen.add(r["art"])
+                out.append(r)
+        except Exception as e:
+            print(f"::warning::{url} failed: {e}")
+    return out
+
 def build_page(rows, stamp):
     data = json.dumps(rows, ensure_ascii=False)
     built = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
@@ -102,6 +182,7 @@ render();
 
 if __name__ == "__main__":
     rows, stamp = fetch_rows()
+    rows += fetch_pdf_rows({r["art"] for r in rows})
     if len(rows) < 50:
         raise SystemExit(f"Only {len(rows)} rows parsed - PDF format may have changed, not overwriting.")
     with open(OUTPUT, "w", encoding="utf-8") as f:
